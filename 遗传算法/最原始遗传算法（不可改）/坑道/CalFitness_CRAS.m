@@ -1,0 +1,298 @@
+%% 适应度计算
+function fitness = CalFitness_CRAS(chrom, N, N_chrom)
+fitness = zeros(N, 1);
+%开始计算适应度
+for i = 1:N
+    alfa_CRAS = chrom(i, 1);
+    belta_CRAS= chrom(i, 2);
+    % alfa_MRI=chrom(i,3);
+    % belta_MRI=chrom(i,4);
+%% 导入参数
+% alfa_CRAS=1e-16;
+% belta_CRAS=1e-17;
+% 
+%alfa_MRI=0.1;
+%belta_MRI=0.1;
+
+inddis=0.1;
+%MRI
+w = 0.001;
+lambda = 0.001;
+
+sigema_0=0.6;
+sigema_k=0.06;
+sigema_c=0.05;
+
+cons=5;
+%CRA
+b_FR=5;
+p_FR=1.2;
+q_main=2;
+%------------------------------------------------------------------------------------------------------------------------
+%卷积参数
+noiselevel=3e-2;%噪声范围
+%构造膜层结构
+obj_tn = 3*ones(1,6);
+% % % obj_tn = [3 3 3 3 3 3 3];
+obj_tn=[obj_tn 10];
+
+%反卷积参数
+MAXGEN_CRAS = 300;
+MAXGEN_MRI = 300;
+%% sigma
+%线性
+sigma_change=@(sigema_0,sigema_k,i,inddis,sigema_c)sigema_0+sigema_k*(i*inddis);
+%常数
+% sigma_change=@(sigema_0,sigema_k,i,inddis,sigema_c)0.1;
+%开根号
+% sigma_change=@(sigema_0,sigema_k,i,inddis,sigema_c)sqrt(sigema_0+sigema_k*(i*inddis)^2);
+%指数
+% sigma_change=@(sigema_0,sigema_k,i,inddis,sigema_c)sigema_k*sigema_0^(sigema_c*(i*inddis));
+%------------------------------------------------------------------------------------------------------------------------
+%% 卷积
+wide=sum(obj_tn);
+% tn = round(obj_tn);  %四舍五入
+tn=obj_tn;
+layer=length(tn);
+% y=zeros(1,sum(tn)/inddis+1);
+z0=zeros(1,layer+1);
+for i=1:length(z0)       %分层位置
+    if i==1
+        z0(1,i)=0; %起始层
+    else
+        z0(1,i)=z0(1,1)+sum(tn(1:i-1));
+    end
+end
+
+y=zeros(1,round((z0(end)-z0(1))/inddis+1));
+for i=1:1:layer               %建立层结构——奇数浓度为0，偶数浓度为1，层结构奇偶交错
+    len=round((z0(i+1)-z0(i))/inddis);
+    if mod(i,2)==1     %奇数
+        for k=1:1:len
+            y(round((z0(i)-z0(1))/inddis)+k)=0;%第一层是0浓度层这边就是0，否则是1
+        end
+    else %偶数
+        for k=1:1:len
+            y(round((z0(i)-z0(1))/inddis)+k)=1;
+        end
+    end
+end
+%x1为深度，y为成分分布
+x1=z0(1):inddis:z0(end);
+ra2=x1';
+y=y';
+depth_data=y;
+tcra=ra2./q_main;
+
+%MRI卷积
+n=length(ra2);
+c=zeros(n);
+for i=1:1:n
+    sigema=sigma_change(sigema_0,sigema_k,i,inddis,sigema_c);
+    delta=ceil(max([w,sigema,lambda]));
+    sigwx=-w:inddis:cons*delta;
+    gw=exp(-(sigwx+w)/w)/w;
+    sigsx=-cons*delta:inddis:cons*delta;
+    gsigema=exp(-sigsx.^2/(2*(sigema.^2)))/(sqrt(2*pi)*sigema);
+    siglx=-cons*delta:inddis:0;
+    glambda=exp(siglx/lambda)/lambda;
+    sigy=conv(conv(gw,gsigema),glambda);
+    if  floor((cons*delta+w)/inddis)==0
+        sigy=sigy(ceil((cons*delta+w)/inddis):floor((3*cons*delta+w)/inddis));
+    else
+        sigy=sigy(floor((cons*delta+w)/inddis):floor((3*cons*delta+w)/inddis));%取样
+    end
+    tms=sum(sigy)*inddis;
+    sigy=sigy./tms;
+    sigy=fliplr(sigy);%∫gxdz的g翻转
+    delta=ceil(max([w,sigma_change(sigema_0,sigema_k,i,inddis,sigema_c),lambda]));
+    gap = cons*(ceil(max([w,sigma_change(sigema_0,sigema_k,i,inddis,sigema_c),lambda]))-delta);    %修改了sigma变化函数，2023/3/29
+    sigy = sigy(gap+1:end-gap);                                   % 切除gap，2022/2/23添加
+    if i<=cons*delta/inddis
+        for k=1:1:(length(sigy)+1)/2-1+i
+            c(i,k)=sigy(floor((length(sigy)+1)/2)-i+k);
+        end
+    elseif i>cons*delta/inddis && i<n-cons*delta/inddis
+        for k=1:1:2*cons*delta/inddis
+            c(i,i-floor(cons*delta/inddis)+k)=sigy(k);
+        end
+    else
+        for k=1:1:n-i+cons*delta/inddis
+            c(i,i-floor(cons*delta/inddis)+k)=sigy(k);
+        end
+    end
+end
+I_MRI=c*depth_data*inddis;
+
+% CRA卷积
+n=length(ra2);
+A=zeros(n);  %CRAS的分辨率矩阵
+dz=inddis;
+g2=@(r)r.*(b_FR+2).*(1+(p_FR-1).*(r.^b_FR)).*q_main./(1+r)./(b_FR+2.*p_FR);
+z=@(t,r,b_FR,p_FR,q_main)((b_FR+2).*(1+(p_FR-1).*(r.^b_FR)).*q_main.*t./(b_FR+2.*p_FR));
+r=@(z,t,b_FR,p_FR,q_main)nthroot(abs(((z.*(b_FR+2.*p_FR))./(b_FR+2)./q_main./t-1)./(p_FR-1)),b_FR);
+%CRAS分辨率矩阵
+if p_FR<1    %凸坑
+    for i=2:1:n
+        %解决extend部分
+        if z(tcra(i),0,b_FR,p_FR,q_main)<(n-1)*dz  %底点没超过膜层总厚度
+            e=ceil((z(tcra(i),0,b_FR,p_FR,q_main)-(i-1)*dz)/dz);   %extend
+            up=r((i+e-2)*dz,tcra(i),b_FR,p_FR,q_main);  %((i-1)+e)-1
+            I_change=integral(g2,0,up);
+            A(i,i+e-1)=I_change;
+            for h=1:1:e-1
+                down=up;
+                up=r((i+e-2-h)*dz,tcra(i),b_FR,p_FR,q_main);
+                I_change=integral(g2,down,up);
+                A(i,i+e-1-h)=I_change;
+            end
+        else       %底点超过了膜层总厚度
+            e=n-i;
+            if e>0
+                for L=1:1:e
+                    up=r((i-2+L)*dz,tcra(i),b_FR,p_FR,q_main); %(i-1)+(L-1)
+                    down=r((i-1+L)*dz,tcra(i),b_FR,p_FR,q_main);
+                    I_change=integral(g2,down,up);
+                    A(i,i-1+L)=I_change;%
+                end
+                I_change=integral(g2,0,down);
+                A(i,n)=I_change;%
+            end
+            I_change=integral(g2,0,r((n-1)*dz,tcra(i),b_FR,p_FR,q_main));
+            A(n,n)=I_change;%
+        end
+        %解决p=1上面的部分
+        k=1;
+        while (i-1-k)*dz>z(tcra(i),1,b_FR,p_FR,q_main)    %(i-1)dz为i交界处的深度
+            down=r((i-k)*dz,tcra(i),b_FR,p_FR,q_main);
+            up=r((i-1-k)*dz,tcra(i),b_FR,p_FR,q_main);
+            I_change=integral(g2,down,up);
+            A(i,i-k)=I_change;
+            k=k+1;
+        end
+        down=up;
+        I_change=integral(g2,down,1);
+        A(i,i-k)=I_change;
+    end
+    I_change=integral(g2,0,1);
+    A(1,1)=I_change;
+
+elseif p_FR>1   %凹坑
+    for i=2:1:n
+        e=ceil(((i-1)*dz-z(tcra(i),0,b_FR,p_FR,q_main))/dz);
+        up=r((i-e)*dz,tcra(i),b_FR,p_FR,q_main);  %((i-1)+e))+1
+        I_change=integral(g2,0,up);
+        A(i,i-e)=I_change;
+        for h=1:1:e-1
+            down=up;
+            up=r((i-e+h)*dz,tcra(i),b_FR,p_FR,q_main);  %(i-1)+e+2
+            I_change=integral(g2,down,up);
+            A(i,i-e+h)=I_change;
+        end
+
+        k=1;
+        while (i-1+k)*dz<z(tcra(i),1,b_FR,p_FR,q_main) && (i-1+k)*dz<=(n-1)*dz  %r=1超过了这层 && 没穿
+            down=r((i-2+k)*dz,tcra(i),b_FR,p_FR,q_main);
+            up=r((i-1+k)*dz,tcra(i),b_FR,p_FR,q_main);
+            I_change=integral(g2,down,up);
+            A(i,i-1+k)=I_change;
+            k=k+1;
+        end
+
+        down=up;
+        I_change=integral(g2,down,1);
+        A(i,i-1+k)=I_change;%
+    end
+    I_change=integral(g2,0,1);
+    A(1,1)=I_change;
+elseif p_FR==1
+    A=diag(ones(n,1));
+end
+
+
+%A的∫gxdx积分归一化;
+for i=1:1:n
+    zong=sum(A(i,:))*inddis;
+    A(i,:)=A(i,:)./zong;
+end
+% 构造I_MRI-cra
+I_MRI_cra=A*I_MRI*inddis;
+
+
+% % 加噪声
+num=floor(length(I_MRI_cra)/2); %一半数据点
+geintA=randperm(length(I_MRI_cra));%generated random number
+    geintA=geintA(1:num);
+for i=1:1:num
+    %rand_zf = 2*rand() - 1; 
+    rand_zf = rand();     %生成均值为 0，方差为 1 的高斯噪声
+    I_MRI_cra(geintA(i),1)=I_MRI_cra(geintA(i),1)+noiselevel*rand_zf;
+end
+
+I_MRI_cra(I_MRI_cra>1)=1;%简化版的判断语句
+I_MRI_cra(I_MRI_cra<0)=0;
+
+%% CRA反卷积
+trace_tao_CRAS = zeros(1,MAXGEN_CRAS);           %tao跟踪
+trace_wucha_CRAS = zeros(1,MAXGEN_CRAS);        %误差跟踪
+
+wucha0_CRAS=zeros(1,MAXGEN_CRAS);%MAXGEN迭代次数
+D_CRAS=eye(n)+diag(-ones(n-1,1),1);
+D_CRAS=D_CRAS(1:n-1,:);
+f_CRAS=zeros(n,1);
+tvg_CRAS=I_MRI_cra;%tvg=tv+g
+%
+T_fun=@(A,x,n,alpha,beta,D)1/2*norm(A*x-n,2)^2+alpha*sum(((D*x).^2+beta^2).^0.5);
+%------------------------------------------------------------------------------------------------------------------------
+for j=1:MAXGEN_CRAS
+    re_CRAS=A*f_CRAS-tvg_CRAS;   % AX-b, A为A,f为X,b为tvg
+    wucha0_CRAS(j) = sqrt(sum(re_CRAS.^2)/(wide/inddis));%反卷积误差算法
+    grad_tv_CRAS = D_CRAS'*diag(((D_CRAS*f_CRAS/dz).^2+belta_CRAS^2).^(-1/2))*D_CRAS*f_CRAS/dz;   % L(X)*X
+    grad_CRAS = A'*re_CRAS + alfa_CRAS*grad_tv_CRAS;%Gradient vector
+    %因奇异，+eps
+    Hessian_CRAS= A'*A+alfa_CRAS*D_CRAS'*diag(((D_CRAS*f_CRAS/dz).^2+belta_CRAS^2).^(-1/2))*D_CRAS/dz;%+alfa_cra*D'*diag(2*(D*f/dz).^2)*(-0.5*(((D*f).^2+nelta^2).^(-3/2)))*D/dz;%Hessian matrix
+    S_CRAS=-Hessian_CRAS\grad_CRAS;  % Hessian的逆*梯度
+
+    %沿方向S一维搜索(0.618法)
+    inf=0.0001;
+    sup=0.1;
+    g1 = 0.618;
+    g2 = 0.382;
+    L = 0.001;%精度
+    lambda0 = inf + (sup - inf)*g2;
+    u = inf + (sup - inf)*g1;
+    r = inf;     %2022/2/23添加
+    for i=1:20
+        T_lambda = T_fun(A,f_CRAS+lambda0*S_CRAS,tvg_CRAS,alfa_CRAS,belta_CRAS,D_CRAS);
+        T_u = T_fun(A,f_CRAS+u*S_CRAS,tvg_CRAS,alfa_CRAS,belta_CRAS,D_CRAS);
+        if T_lambda>T_u
+            inf = lambda0;
+            lambda0 = u;
+            u = inf + g1*(sup-inf);
+        elseif T_lambda<=T_u
+            sup = u;
+            u = lambda0;
+            lambda0 = inf + g2*(sup-inf);
+        end
+        if (sup-inf)<L
+            break
+        end
+    end
+    btt = 1/2*(sup+inf);
+    if T_fun(A,f_CRAS+btt*S_CRAS,tvg_CRAS,alfa_CRAS,belta_CRAS,D_CRAS)<T_fun(A,f_CRAS+r*S_CRAS,tvg_CRAS,alfa_CRAS,belta_CRAS,D_CRAS)     %2022/2/23添加
+        btt = 1/2*(sup+inf);
+    else
+        btt = r;
+    end
+    trace_tao_CRAS(j) = btt;
+    f_CRAS = f_CRAS+btt*S_CRAS;
+end
+
+
+f_out_CRAS = f_CRAS/inddis;
+f_out_CRAS(f_out_CRAS>1)=1;%简化版的判断语句
+f_out_CRAS(f_out_CRAS<0)=0;
+wucha_CRAS=100*sqrt(sum((f_out_CRAS - I_MRI).^2)/length(f_out_CRAS));%卷积误差算法
+disp(['坑道反卷积误差=' num2str(wucha_CRAS) '%']);
+ fitness(i) =1/((100*sqrt(sum((f_out_CRAS - I_MRI).^2)/length(f_out_CRAS)))+1e-4);
+end
